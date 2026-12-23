@@ -19,8 +19,17 @@ podman compose up -d --remove-orphans
 ```
 
 from the project's own directory — the same recovery path that reliably fixed
-those breakages manually. Compose is a no-op for images that did not change, so
-unchanged projects are untouched.
+those breakages manually.
+
+> **Note:** `podman compose up -d` only recreates a container when its compose
+> *configuration hash* changes (or with `--force-recreate`). It does **not**
+> notice that a `pull` moved an image tag to a new image ID, so a plain
+> `up -d` after a pull would silently leave the old container running. To make
+> updates actually apply, `watchtower-next` compares each running container's
+> image ID against the image IDs its compose file currently resolves to (with
+> `${VAR}` tags expanded from the project's `.env`) and adds
+> `--force-recreate` when any container is stale. Projects whose images did
+> not change are still left untouched.
 
 ## How it works
 
@@ -37,8 +46,11 @@ unchanged projects are untouched.
 5. Applies `exclude_patterns` (regex against project dir name / file path).
 6. If `auto_rollback` is enabled, tags each referenced image as
    `<image>:<tag>-ROLLBACK` before pulling.
-7. Pulls and recreates matched projects one at a time; waits, then verifies
-   the named containers are still running.
+7. Pulls and recreates matched projects one at a time. Before recreating, it
+   detects image drift (a running container whose image ID no longer matches
+   the compose file's current image IDs) and adds `--force-recreate` so the
+   pulled update actually applies; then waits and verifies the named containers
+   are still running.
 8. **Auto-rollback** (opt-in): if the updated project fails to start, the
    original image tag is moved back onto the `<image>-ROLLBACK` image and the
    project is recreated on the previous version, then verified again.

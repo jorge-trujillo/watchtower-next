@@ -10,7 +10,10 @@ Behavior:
     whose names match a case-insensitive regex.
   * Extracts ``container_name`` values from each compose file.
   * Updates only projects with at least one currently running container.
-  * Per project: ``<compose_command> pull`` then ``up -d --remove-orphans``.
+  * Per project: ``<compose_command> pull`` then ``up -d --remove-orphans``,
+    adding ``--force-recreate`` when a running container's image no longer
+    matches the compose file's current image IDs (podman-compose does not
+    notice that a pulled update moved an image tag).
   * Failures are isolated per project; a summary and exit code report them.
 """
 
@@ -42,6 +45,7 @@ CONTAINER_NAME_RE = re.compile(
     r"^\s*container_name:\s*[\"']?([\w.-]+)[\"']?\s*(?:#.*)?$"
 )
 IMAGE_REF_RE = re.compile(r"^\s*image:\s*[\"']?([^\s\"'#]+)[\"']?\s*(?:#.*)?$")
+ENV_VAR_RE = re.compile(r"\$\{(\w+)\}")
 
 EXIT_OK = 0
 EXIT_FAILURES = 1
@@ -348,6 +352,124 @@ def images_are_current(project: Project, refs: list[str]) -> bool:
     return True
 
 
+# --------------------------------------------------------------------------
+# Image drift detection
+# --------------------------------------------------------------------------
+
+
+def load_project_env(project: Project) -> dict[str, str]:
+    """Parse ``KEY=VALUE`` pairs from the project's ``.env`` file.
+
+    Mirrors what compose does when resolving ``${VAR}`` placeholders in
+    image refs. Best effort: a missing file yields an empty mapping.
+    """
+    env: dict[str, str] = {}
+    env_file = project.directory / ".env"
+    if not env_file.is_file():
+        return env
+    text = env_file.read_text(encoding="utf-8", errors="replace")
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key:
+            env[key] = value
+    return env
+
+
+def resolve_image_ref(ref: str, env: dict[str, str]) -> str | None:
+    """Substitute ``${VAR}`` placeholders in *ref* using *env*.
+
+    Returns ``None`` when a placeholder has no value, i.e. the reference
+    cannot be resolved without compose's full environment.
+    """
+    parts: list[str] = []
+    last = 0
+    for match in ENV_VAR_RE.finditer(ref):
+        var = match.group(1)
+        if var not in env:
+            return None
+        parts.append(ref[last:match.start()])
+        parts.append(env[var])
+        last = match.end()
+    parts.append(ref[last:])
+    return "".join(parts)
+
+
+def current_image_ids(project: Project) -> set[str] | None:
+    """Local image IDs the project's compose image refs currently point at.
+
+    Returns ``None`` when any ref cannot be resolved (``${VAR}`` without a
+    ``.env`` entry) or is not present locally, i.e. when staleness cannot
+    be determined reliably.
+    """
+    env = load_project_env(project)
+    ids: set[str] = set()
+    for ref in extract_image_refs(project.compose_file):
+        resolved = resolve_image_ref(ref, env)
+        if resolved is None:
+            return None
+        try:
+            result = subprocess.run(
+                ["podman", "image", "inspect", resolved, "--format", "{{.ID}}"],
+                capture_output=True, text=True, timeout=60,
+            )
+        except (subprocess.SubprocessError, OSError):
+            return None
+        if result.returncode != 0:
+            return None
+        ids.add(result.stdout.strip())
+    return ids
+
+
+def containers_stale(project: Project, running: dict[str, str]) -> bool:
+    """True when a running container's image ID is not among the project's
+    current compose image IDs.
+
+    podman-compose only recreates containers on a compose-file config change
+    or ``--force-recreate``; it never notices that a pulled update moved an
+    image tag to a new ID. Without this check a pulled update would silently
+    not apply and the project would be reported unchanged forever.
+    """
+    current_ids = current_image_ids(project)
+    if current_ids is None:
+        log.info(
+            "[%s] cannot resolve every image ref; assuming recreation needed",
+            project.name,
+        )
+        return True
+    for name in project.container_names:
+        if name not in running:
+            continue
+        try:
+            result = subprocess.run(
+                ["podman", "inspect", name, "--format", "{{.Image}}"],
+                capture_output=True, text=True, timeout=60,
+            )
+        except (subprocess.SubprocessError, OSError):
+            return True
+        if result.returncode != 0:
+            continue
+        image_id = result.stdout.strip()
+        if image_id not in current_ids:
+            log.info(
+                "[%s] %s runs a stale image (%s); recreating with "
+                "--force-recreate",
+                project.name,
+                name,
+                image_id[:12],
+            )
+            return True
+    return False
+
+
 def pull_images(config: Config, project: Project) -> None:
     cmd = _compose_args(config, project, "pull")
     log.info("[%s] pulling: %s", project.name, shlex.join(cmd))
@@ -362,8 +484,13 @@ def pull_images(config: Config, project: Project) -> None:
         raise RuntimeError(f"pull failed with exit code {result.returncode}")
 
 
-def recreate_containers(config: Config, project: Project) -> None:
-    cmd = _compose_args(config, project, "up", "-d", "--remove-orphans")
+def recreate_containers(
+    config: Config, project: Project, force: bool = False
+) -> None:
+    args = ["up", "-d", "--remove-orphans"]
+    if force:
+        args.append("--force-recreate")
+    cmd = _compose_args(config, project, *args)
     log.info("[%s] recreating: %s", project.name, shlex.join(cmd))
     if config.dry_run:
         return
@@ -537,7 +664,9 @@ def attempt_rollback(config: Config, project: Project) -> bool:
                 continue
             podman_tag(rollback_ref, ref)
             log.warning("[%s] restored %s from %s", project.name, ref, rollback_ref)
-        recreate_containers(config, project)
+        # Force: the tags were moved back, but a plain ``up -d`` would not
+        # notice that running containers still use the new image.
+        recreate_containers(config, project, force=True)
         return True
     except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
         log.error("[%s] rollback failed: %s", project.name, exc)
@@ -579,8 +708,8 @@ def update_project(config: Config, project: Project) -> str:
     """Update one project. Returns ``updated`` or ``unchanged``.
 
     Projects listed in ``no_pull_projects`` skip the pull step: their images
-    are built locally and only change when rebuilt, in which case ``up -d``
-    recreates the containers from the new image ID.
+    are built locally and only change when rebuilt, in which case the drift
+    check recreates the containers from the new image ID.
     """
     before = snapshot_containers(project, list_running_containers())
     if project.name in config.no_pull_projects:
@@ -591,7 +720,8 @@ def update_project(config: Config, project: Project) -> str:
         log.info("[%s] images already current; skipping pull", project.name)
     else:
         pull_images(config, project)
-    recreate_containers(config, project)
+    force = containers_stale(project, list_running_containers())
+    recreate_containers(config, project, force=force)
     if config.dry_run:
         return "updated"
     after = snapshot_containers(project, list_running_containers())
