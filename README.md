@@ -76,7 +76,7 @@ See [config.toml.example](config.toml.example) for the complete example.
 | `compose_file_regex` | `compose.(yaml|yml)` | Case-insensitive Compose filename regex. |
 | `exclude_patterns` | `[]` | Regexes for projects to skip. |
 | `compose_command` | `<engine> compose` | Optional Compose command override. |
-| `log_dir` | `logs` | Directory for dated run logs. |
+| `log_dir` | `logs` | Directory for dated run logs; macOS user agents should use `~/Library/Logs/watchtower-next`. |
 | `log_retention_days` | `30` | Log retention window. |
 | `post_update_wait_seconds` | `10` | Delay before post-update verification. |
 | `auto_rollback` | `false` | Tag images before pulling and restore them after failed startup. |
@@ -122,6 +122,10 @@ plutil -lint ~/Library/LaunchAgents/local.watchtower-next.plist
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.watchtower-next.plist
 launchctl print "gui/$(id -u)/local.watchtower-next"
 ```
+
+The supplied big-mac configuration writes per-run logs and launchd output under
+`/Users/jorge/Library/Logs/watchtower-next/`. Adjust `log_dir` and the plist paths
+for another user or checkout.
 
 A user LaunchAgent requires a logged-in session and a running Colima VM. To stop
 the schedule:

@@ -33,8 +33,8 @@
         <integer>0</integer>
     </dict>
     <key>StandardOutPath</key>
-    <string>/Users/jorge/git/watchtower-next/logs/launchd.log</string>
+    <string>/Users/jorge/Library/Logs/watchtower-next/launchd.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/jorge/git/watchtower-next/logs/launchd.log</string>
+    <string>/Users/jorge/Library/Logs/watchtower-next/launchd.log</string>
 </dict>
 </plist>

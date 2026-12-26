@@ -29,8 +29,10 @@ exclude_patterns = [
     # "experiments/",
 ]
 
-# Run logs are written here as watchtower-next-YYYYMMDD-HHMMSS.log
-log_dir = "logs"
+# Directory for dated run logs. This is the conventional macOS user location.
+# On Linux, choose a suitable user/system log directory instead, such as
+# ~/.local/state/watchtower-next or a root-managed /var/log subdirectory.
+log_dir = "~/Library/Logs/watchtower-next"
 
 # Run logs older than this many days are deleted at the start of each run.
 log_retention_days = 30

@@ -25,7 +25,7 @@ watchtower-next/
 ├── launchd/                  # macOS user LaunchAgent template
 ├── tests/                    # standard-library unit tests
 ├── .venv/                    # isolated environment (gitignored)
-├── logs/                     # runtime output (gitignored)
+├── logs/                     # development logs (gitignored; macOS uses ~/Library/Logs)
 └── README.md
 ```
 
