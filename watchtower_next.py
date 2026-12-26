@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""watchtower-next: keep podman compose projects up to date.
+"""watchtower-next: keep Podman or Docker Compose projects up to date.
 
 A compose-file-based replacement for watchtower. Projects are pulled and
 recreated from their compose files, avoiding the runtime-state drift that
@@ -12,8 +12,8 @@ Behavior:
   * Updates only projects with at least one currently running container.
   * Per project: ``<compose_command> pull`` then ``up -d --remove-orphans``,
     adding ``--force-recreate`` when a running container's image no longer
-    matches the compose file's current image IDs (podman-compose does not
-    notice that a pulled update moved an image tag).
+    matches the compose file's current image IDs (Podman Compose can require
+    this check after a pulled update moves an image tag).
   * Failures are isolated per project; a summary and exit code report them.
 """
 
@@ -34,6 +34,8 @@ from pathlib import Path
 
 DEFAULT_CONFIG_NAME = "config.toml"
 DEFAULT_FILE_REGEX = r"compose.(yaml|yml)"
+DEFAULT_CONTAINER_ENGINE = "podman"
+SUPPORTED_CONTAINER_ENGINES = {"podman", "docker"}
 DEFAULT_LOG_RETENTION_DAYS = 30
 DEFAULT_POST_UPDATE_WAIT_SECONDS = 10
 PULL_TIMEOUT_SECONDS = 1800
@@ -59,6 +61,21 @@ class ConfigError(Exception):
 
 
 @dataclass(frozen=True)
+class ContainerRuntime:
+    """Container CLI commands for one supported engine."""
+
+    engine: str
+    docker_host: str | None = None
+
+    def command(self, *args: str) -> list[str]:
+        command = [self.engine]
+        if self.engine == "docker" and self.docker_host:
+            command.extend(["--host", self.docker_host])
+        command.extend(args)
+        return command
+
+
+@dataclass(frozen=True)
 class Config:
     base_dir: Path
     file_regex: re.Pattern[str]
@@ -72,6 +89,13 @@ class Config:
     no_pull_projects: tuple[str, ...] = ()
     digest_check: bool = True
     dry_run: bool = False
+    container_engine: str = DEFAULT_CONTAINER_ENGINE
+    docker_host: str | None = None
+    ignore_buildable: bool = False
+
+    @property
+    def runtime(self) -> ContainerRuntime:
+        return ContainerRuntime(self.container_engine, self.docker_host)
 
 
 @dataclass
@@ -141,7 +165,20 @@ def load_config(config_file: Path, dry_run: bool) -> Config:
     except re.error as exc:
         raise ConfigError(f"invalid regex in config: {exc}") from exc
 
-    compose_command = tuple(shlex.split(str(raw.get("compose_command", "podman compose"))))
+    container_engine = str(
+        raw.get("container_engine", DEFAULT_CONTAINER_ENGINE)
+    ).lower()
+    if container_engine not in SUPPORTED_CONTAINER_ENGINES:
+        supported = ", ".join(sorted(SUPPORTED_CONTAINER_ENGINES))
+        raise ConfigError(
+            f"unsupported container_engine {container_engine!r}; expected {supported}"
+        )
+    docker_host_raw = raw.get("docker_host")
+    docker_host = str(docker_host_raw).strip() if docker_host_raw else None
+    default_compose_command = f"{container_engine} compose"
+    compose_command = tuple(
+        shlex.split(str(raw.get("compose_command", default_compose_command)))
+    )
     if not compose_command:
         raise ConfigError("compose_command is empty")
 
@@ -154,6 +191,7 @@ def load_config(config_file: Path, dry_run: bool) -> Config:
     rollback_tag_cleanup = bool(raw.get("rollback_tag_cleanup", True))
     no_pull_projects = tuple(str(p) for p in raw.get("no_pull_projects", []))
     digest_check = bool(raw.get("digest_check", True))
+    ignore_buildable = bool(raw.get("ignore_buildable", container_engine == "docker"))
 
     return Config(
         base_dir=base_dir,
@@ -167,7 +205,10 @@ def load_config(config_file: Path, dry_run: bool) -> Config:
         rollback_tag_cleanup=rollback_tag_cleanup,
         no_pull_projects=no_pull_projects,
         digest_check=digest_check,
+        ignore_buildable=ignore_buildable,
         dry_run=dry_run,
+        container_engine=container_engine,
+        docker_host=docker_host,
     )
 
 
@@ -220,7 +261,9 @@ def scan_projects(config: Config) -> list[Project]:
         if not child.is_dir():
             continue
         matches = sorted(
-            f for f in child.iterdir() if f.is_file() and config.file_regex.search(f.name)
+            f
+            for f in child.iterdir()
+            if f.is_file() and config.file_regex.search(f.name)
         )
         if not matches:
             continue
@@ -250,16 +293,18 @@ def match_exclusion(project: Project, config: Config) -> str | None:
     return None
 
 
-def list_running_containers() -> dict[str, str]:
+def list_running_containers(config: Config) -> dict[str, str]:
     """Return running containers as ``name -> id``."""
     result = subprocess.run(
-        ["podman", "ps", "--format", "{{.Names}}\t{{.ID}}"],
+        config.runtime.command("ps", "--format", "{{.Names}}\t{{.ID}}"),
         capture_output=True,
         text=True,
         timeout=60,
     )
     if result.returncode != 0:
-        raise RuntimeError(f"podman ps failed: {result.stderr.strip()}")
+        raise RuntimeError(
+            f"{config.container_engine} ps failed: {result.stderr.strip()}"
+        )
     containers: dict[str, str] = {}
     for line in result.stdout.splitlines():
         name, _, container_id = line.partition("\t")
@@ -273,8 +318,23 @@ def list_running_containers() -> dict[str, str]:
 # --------------------------------------------------------------------------
 
 
+def _compose_command(config: Config) -> list[str]:
+    """Return the Compose command, including an optional Docker host."""
+    command = list(config.compose_command)
+    if (
+        config.container_engine == "docker"
+        and config.docker_host
+        and command
+        and Path(command[0]).name == "docker"
+        and "--host" not in command
+        and "-H" not in command
+    ):
+        command = [command[0], "--host", config.docker_host, *command[1:]]
+    return command
+
+
 def _compose_args(config: Config, project: Project, *args: str) -> list[str]:
-    return [*config.compose_command, "-f", str(project.compose_file), *args]
+    return [*_compose_command(config), "-f", str(project.compose_file), *args]
 
 
 def _log_result(label: str, result: subprocess.CompletedProcess[str]) -> None:
@@ -288,12 +348,8 @@ def _log_result(label: str, result: subprocess.CompletedProcess[str]) -> None:
 # --------------------------------------------------------------------------
 
 
-def remote_image_digest(ref: str) -> str | None:
-    """Current digest of *ref* in its registry, via skopeo. ``None`` if unknown.
-
-    A read-only registry query (manifest only, no layers). ``None`` means the
-    check could not run or be trusted, and callers should fall back to pulling.
-    """
+def _podman_remote_image_digest(ref: str) -> str | None:
+    """Return a Podman registry digest via Skopeo, if available."""
     try:
         result = subprocess.run(
             ["skopeo", "inspect", "--format", "{{.Digest}}", f"docker://{ref}"],
@@ -311,11 +367,27 @@ def remote_image_digest(ref: str) -> str | None:
     return digest if digest.startswith("sha256:") else None
 
 
-def local_image_digests(ref: str) -> set[str]:
+def remote_image_digests(config: Config, ref: str) -> set[str]:
+    """Return trustworthy remote digests, or an empty set to force a pull.
+
+    Podman retains the Skopeo-based optimization. Docker's local image metadata
+    and manifest-list digests are not interchangeable across Docker versions,
+    so Docker currently uses the safe always-pull path.
+    """
+    if config.container_engine == "docker":
+        log.debug("Docker digest check unavailable; pulling %s instead", ref)
+        return set()
+    digest = _podman_remote_image_digest(ref)
+    return {digest} if digest else set()
+
+
+def local_image_digests(config: Config, ref: str) -> set[str]:
     """Digest values recorded in the local image's ``RepoDigests``."""
     try:
         result = subprocess.run(
-            ["podman", "image", "inspect", ref, "--format", "{{json .RepoDigests}}"],
+            config.runtime.command(
+                "image", "inspect", ref, "--format", "{{json .RepoDigests}}"
+            ),
             capture_output=True,
             text=True,
             timeout=60,
@@ -328,25 +400,25 @@ def local_image_digests(ref: str) -> set[str]:
     return {entry.split("@", 1)[1] for entry in entries if "@" in entry}
 
 
-def images_are_current(project: Project, refs: list[str]) -> bool:
+def images_are_current(config: Config, project: Project, refs: list[str]) -> bool:
     """True when every checkable *ref* already matches its registry digest.
 
     Refs this script cannot resolve (``${VAR}`` tags) force a pull; refs whose
-    digest cannot be fetched also force a pull, so a broken skopeo setup
-    degrades to the old always-pull behavior rather than skipping updates.
+    digest cannot be fetched also force a pull, so unavailable digest checks
+    degrade to the safe always-pull behavior.
     """
     for ref in refs:
         if "${" in ref:
             return False
-        remote = remote_image_digest(ref)
-        if remote is None:
+        remote_digests = remote_image_digests(config, ref)
+        if not remote_digests:
             return False
-        if remote not in local_image_digests(ref):
+        if remote_digests.isdisjoint(local_image_digests(config, ref)):
             log.info(
-                "[%s] %s changed upstream (registry digest %s)",
+                "[%s] %s changed upstream (registry digests: %s)",
                 project.name,
                 ref,
-                remote,
+                ", ".join(sorted(remote_digests)),
             )
             return False
     return True
@@ -403,7 +475,7 @@ def resolve_image_ref(ref: str, env: dict[str, str]) -> str | None:
     return "".join(parts)
 
 
-def current_image_ids(project: Project) -> set[str] | None:
+def current_image_ids(config: Config, project: Project) -> set[str] | None:
     """Local image IDs the project's compose image refs currently point at.
 
     Returns ``None`` when any ref cannot be resolved (``${VAR}`` without a
@@ -418,7 +490,9 @@ def current_image_ids(project: Project) -> set[str] | None:
             return None
         try:
             result = subprocess.run(
-                ["podman", "image", "inspect", resolved, "--format", "{{.ID}}"],
+                config.runtime.command(
+                    "image", "inspect", resolved, "--format", "{{.ID}}"
+                ),
                 capture_output=True, text=True, timeout=60,
             )
         except (subprocess.SubprocessError, OSError):
@@ -429,16 +503,15 @@ def current_image_ids(project: Project) -> set[str] | None:
     return ids
 
 
-def containers_stale(project: Project, running: dict[str, str]) -> bool:
+def containers_stale(config: Config, project: Project, running: dict[str, str]) -> bool:
     """True when a running container's image ID is not among the project's
     current compose image IDs.
 
-    podman-compose only recreates containers on a compose-file config change
-    or ``--force-recreate``; it never notices that a pulled update moved an
-    image tag to a new ID. Without this check a pulled update would silently
-    not apply and the project would be reported unchanged forever.
+    Podman Compose can require an explicit recreation after a pulled update
+    moves an image tag to a new ID. Docker Compose also detects image changes;
+    retaining the check keeps behavior consistent across both engines.
     """
-    current_ids = current_image_ids(project)
+    current_ids = current_image_ids(config, project)
     if current_ids is None:
         log.info(
             "[%s] cannot resolve every image ref; assuming recreation needed",
@@ -450,7 +523,7 @@ def containers_stale(project: Project, running: dict[str, str]) -> bool:
             continue
         try:
             result = subprocess.run(
-                ["podman", "inspect", name, "--format", "{{.Image}}"],
+                config.runtime.command("inspect", name, "--format", "{{.Image}}"),
                 capture_output=True, text=True, timeout=60,
             )
         except (subprocess.SubprocessError, OSError):
@@ -471,7 +544,10 @@ def containers_stale(project: Project, running: dict[str, str]) -> bool:
 
 
 def pull_images(config: Config, project: Project) -> None:
-    cmd = _compose_args(config, project, "pull")
+    args = ["pull"]
+    if config.container_engine == "docker" and config.ignore_buildable:
+        args.append("--ignore-buildable")
+    cmd = _compose_args(config, project, *args)
     log.info("[%s] pulling: %s", project.name, shlex.join(cmd))
     if config.dry_run:
         return
@@ -510,9 +586,9 @@ def snapshot_containers(
     return {n: i for n, i in running.items() if n in project.container_names}
 
 
-def verify_running(project: Project) -> list[str]:
+def verify_running(config: Config, project: Project) -> list[str]:
     """Return this project's container names that are not running."""
-    running = list_running_containers()
+    running = list_running_containers(config)
     return [n for n in project.container_names if n not in running]
 
 
@@ -534,20 +610,28 @@ def rollback_ref_for(ref: str) -> str | None:
     return f"{base}:{tag}-ROLLBACK"
 
 
-def podman_image_exists(ref: str) -> bool:
+def image_exists(config: Config, ref: str) -> bool:
+    """Return whether *ref* exists in the selected engine's image store."""
     result = subprocess.run(
-        ["podman", "image", "exists", ref], capture_output=True, timeout=60
+        config.runtime.command("image", "inspect", ref, "--format", "{{.ID}}"),
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
     return result.returncode == 0
 
 
-def podman_tag(source: str, target: str) -> None:
+def tag_image(config: Config, source: str, target: str) -> None:
     result = subprocess.run(
-        ["podman", "tag", source, target], capture_output=True, text=True, timeout=60
+        config.runtime.command("tag", source, target),
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
     if result.returncode != 0:
         raise RuntimeError(
-            f"podman tag {source} -> {target} failed: {result.stderr.strip()}"
+            f"{config.container_engine} tag {source} -> {target} failed: "
+            f"{result.stderr.strip()}"
         )
 
 
@@ -555,7 +639,7 @@ def tag_rollback_targets(config: Config, project: Project) -> None:
     """Tag each local image referenced by the project as ``<image>-ROLLBACK``.
 
     Called before pulling so the previous version stays addressable by a
-    stable, human-readable tag (and survives ``podman image prune``).
+    stable, human-readable tag (and survives ``the engine's image prune command``).
     In dry-run mode the planned tags are only logged.
     """
     for ref in extract_image_refs(project.compose_file):
@@ -576,7 +660,7 @@ def tag_rollback_targets(config: Config, project: Project) -> None:
                 )
             continue
         try:
-            if not podman_image_exists(ref):
+            if not image_exists(config, ref):
                 log.warning(
                     "[%s] image %s not present locally; no rollback tag created",
                     project.name,
@@ -591,9 +675,9 @@ def tag_rollback_targets(config: Config, project: Project) -> None:
                     rollback_ref,
                 )
                 continue
-            podman_tag(ref, rollback_ref)
+            tag_image(config, ref, rollback_ref)
             log.debug("[%s] tagged rollback image %s", project.name, rollback_ref)
-        except (RuntimeError, subprocess.SubprocessError) as exc:
+        except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
             log.warning(
                 "[%s] could not tag rollback image for %s: %s", project.name, ref, exc
             )
@@ -602,15 +686,15 @@ def tag_rollback_targets(config: Config, project: Project) -> None:
 def cleanup_rollback_tags(config: Config, project: Project) -> None:
     """Remove ``<image>-ROLLBACK`` tags after a verified successful update.
 
-    Untagging lets ``podman image prune`` reclaim the superseded image. Best
-    effort: failures are logged but do not fail the update.
+    Untagging lets the engine's image prune command reclaim the superseded
+    image. Best effort: failures are logged but do not fail the update.
     """
     for ref in extract_image_refs(project.compose_file):
         rollback_ref = rollback_ref_for(ref)
         if rollback_ref is None:
             continue
         try:
-            if not podman_image_exists(rollback_ref):
+            if not image_exists(config, rollback_ref):
                 continue
             if config.dry_run:
                 log.info(
@@ -620,7 +704,7 @@ def cleanup_rollback_tags(config: Config, project: Project) -> None:
                 )
                 continue
             result = subprocess.run(
-                ["podman", "rmi", rollback_ref],
+                config.runtime.command("rmi", rollback_ref),
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -634,7 +718,7 @@ def cleanup_rollback_tags(config: Config, project: Project) -> None:
                 )
                 continue
             log.debug("[%s] removed rollback tag %s", project.name, rollback_ref)
-        except (RuntimeError, subprocess.SubprocessError) as exc:
+        except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
             log.warning(
                 "[%s] could not remove rollback tag for %s: %s",
                 project.name,
@@ -654,7 +738,7 @@ def attempt_rollback(config: Config, project: Project) -> bool:
             rollback_ref = rollback_ref_for(ref)
             if rollback_ref is None:
                 continue
-            if not podman_image_exists(rollback_ref):
+            if not image_exists(config, rollback_ref):
                 log.warning(
                     "[%s] no rollback image %s; leaving %s as-is",
                     project.name,
@@ -662,7 +746,7 @@ def attempt_rollback(config: Config, project: Project) -> bool:
                     ref,
                 )
                 continue
-            podman_tag(rollback_ref, ref)
+            tag_image(config, rollback_ref, ref)
             log.warning("[%s] restored %s from %s", project.name, ref, rollback_ref)
         # Force: the tags were moved back, but a plain ``up -d`` would not
         # notice that running containers still use the new image.
@@ -690,7 +774,7 @@ def handle_failed_start(config: Config, project: Project, missing: list[str]) ->
     if not attempt_rollback(config, project):
         return "failed"
     time.sleep(config.post_update_wait_seconds)
-    still_missing = verify_running(project)
+    still_missing = verify_running(config, project)
     if still_missing:
         log.error(
             "[%s] rollback did not restore containers: %s",
@@ -711,20 +795,20 @@ def update_project(config: Config, project: Project) -> str:
     are built locally and only change when rebuilt, in which case the drift
     check recreates the containers from the new image ID.
     """
-    before = snapshot_containers(project, list_running_containers())
+    before = snapshot_containers(project, list_running_containers(config))
     if project.name in config.no_pull_projects:
         log.info("[%s] no_pull project; skipping pull", project.name)
     elif config.digest_check and images_are_current(
-        project, extract_image_refs(project.compose_file)
+        config, project, extract_image_refs(project.compose_file)
     ):
         log.info("[%s] images already current; skipping pull", project.name)
     else:
         pull_images(config, project)
-    force = containers_stale(project, list_running_containers())
+    force = containers_stale(config, project, list_running_containers(config))
     recreate_containers(config, project, force=force)
     if config.dry_run:
         return "updated"
-    after = snapshot_containers(project, list_running_containers())
+    after = snapshot_containers(project, list_running_containers(config))
     return "updated" if after != before else "unchanged"
 
 
@@ -773,7 +857,7 @@ def prune_old_logs(log_dir: Path, retention_days: int) -> int:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Compose-file-based auto-updater for podman projects."
+        description="Compose-file-based auto-updater for Podman or Docker projects."
     )
     parser.add_argument(
         "--config",
@@ -795,12 +879,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def check_compose_provider(config: Config) -> None:
     """Verify the compose command can locate a provider before touching anything.
 
-    ``podman compose`` is only a dispatcher; without docker-compose or
-    podman-compose on the PATH every pull/up fails with exit 125. Run the
-    cheap read-only ``version`` subcommand first so a broken environment
-    aborts the whole run instead of failing project by project.
+    Podman Compose is only a dispatcher; without a Compose provider on the
+    PATH every pull/up fails. Run the cheap read-only ``version`` subcommand
+    first so a broken environment aborts the whole run instead of failing
+    project by project.
     """
-    cmd = [*config.compose_command, "version"]
+    cmd = [*_compose_command(config), "version"]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     except (subprocess.SubprocessError, OSError) as exc:
@@ -811,8 +895,8 @@ def check_compose_provider(config: Config) -> None:
         output = (result.stdout + result.stderr).strip()
         raise RuntimeError(
             f"{shlex.join(cmd)} failed with exit code {result.returncode}: {output} "
-            "(is a compose provider such as podman-compose or docker-compose "
-            "installed and on the PATH of the user running this script?)"
+            "(is a Compose provider installed and on the PATH of the user "
+            "running this script?)"
         )
     log.debug("compose provider check passed: %s", shlex.join(cmd))
 
@@ -874,8 +958,8 @@ def run(config: Config, verbose: bool = False) -> int:
         return EXIT_SETUP_ERROR
 
     try:
-        running = list_running_containers()
-    except (RuntimeError, subprocess.SubprocessError) as exc:
+        running = list_running_containers(config)
+    except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
         log.error("could not list running containers: %s", exc)
         return EXIT_SETUP_ERROR
     log.info("found %d running container(s)", len(running))
@@ -896,7 +980,7 @@ def run(config: Config, verbose: bool = False) -> int:
             status = update_project(config, project)
             if status == "updated" and not config.dry_run:
                 time.sleep(config.post_update_wait_seconds)
-                missing = verify_running(project)
+                missing = verify_running(config, project)
                 if missing:
                     status = handle_failed_start(config, project, missing)
                 elif config.rollback_tag_cleanup:

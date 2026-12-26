@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.watchtower-next</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/jorge/git/watchtower-next/.venv/bin/python</string>
+        <string>/Users/jorge/git/watchtower-next/watchtower_next.py</string>
+        <string>--config</string>
+        <string>/Users/jorge/git/watchtower-next/config.toml</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/jorge/git/watchtower-next</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>/Users/jorge</string>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>DOCKER_HOST</key>
+        <string>unix:///Users/jorge/.colima/default/docker.sock</string>
+    </dict>
+    <!-- Create .venv with uv first; edit paths for another macOS checkout. -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Weekday</key>
+        <integer>0</integer>
+        <key>Hour</key>
+        <integer>3</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/Users/jorge/git/watchtower-next/logs/launchd.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/jorge/git/watchtower-next/logs/launchd.log</string>
+</dict>
+</plist>

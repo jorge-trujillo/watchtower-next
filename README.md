@@ -1,133 +1,160 @@
 # watchtower-next
 
-A compose-file-based replacement for [watchtower](https://containrrr.dev/watchtower/)
-for podman + docker-compose-style setups.
+A compose-file-based replacement for [Watchtower](https://containrrr.dev/watchtower/)
+for **Podman on Linux** and **Docker on Linux or macOS**. It updates projects from
+their Compose files instead of recreating containers from runtime state.
 
 ## Why
 
-watchtower recreates containers from **runtime state** via the Docker-compat API
-instead of rebuilding from compose files. That config drift caused:
-
-- containers failing to restart with permission errors
-- container logs stopping
-
+Watchtower recreates containers from runtime state through the Docker-compatible
+API. That can cause configuration drift, permission errors, and broken logging.
 `watchtower-next` instead runs, per project:
 
-```
-podman compose pull
-podman compose up -d --remove-orphans
+```bash
+<engine> compose pull
+<engine> compose up -d --remove-orphans
 ```
 
-from the project's own directory — the same recovery path that reliably fixed
-those breakages manually.
+from the project directory. The engine is selected with `container_engine`:
+`podman` (the default) or `docker`.
 
-> **Note:** `podman compose up -d` only recreates a container when its compose
-> *configuration hash* changes (or with `--force-recreate`). It does **not**
-> notice that a `pull` moved an image tag to a new image ID, so a plain
-> `up -d` after a pull would silently leave the old container running. To make
-> updates actually apply, `watchtower-next` compares each running container's
-> image ID against the image IDs its compose file currently resolves to (with
-> `${VAR}` tags expanded from the project's `.env`) and adds
-> `--force-recreate` when any container is stale. Projects whose images did
-> not change are still left untouched.
+The updater also compares running container image IDs with the images resolved
+from the Compose file and uses `--force-recreate` when needed. This preserves the
+Podman behavior where `podman-compose` does not notice that a pull moved a tag to
+a new image ID. Docker Compose can detect image changes itself, but the check is
+retained for consistent behavior across both engines.
 
 ## How it works
 
-1. Scans `base_dir` **one level deep** for compose files matching a
-   case-insensitive regex (default `compose.(yaml|yml)` — also matches
-   `docker-compose.yml`).
-2. Extracts `container_name` values from each compose file (regex parse, no
-   PyYAML dependency).
-3. Lists running containers via `podman ps`.
-4. **Strict cross-reference**: only projects with at least one
-   `container_name` currently running are updated. Unmatched projects are
-   skipped and logged; running containers not covered by any scanned project
-   are reported informationally.
-5. Applies `exclude_patterns` (regex against project dir name / file path).
-6. If `auto_rollback` is enabled, tags each referenced image as
-   `<image>:<tag>-ROLLBACK` before pulling.
-7. Pulls and recreates matched projects one at a time. Before recreating, it
-   detects image drift (a running container whose image ID no longer matches
-   the compose file's current image IDs) and adds `--force-recreate` so the
-   pulled update actually applies; then waits and verifies the named containers
-   are still running.
-8. **Auto-rollback** (opt-in): if the updated project fails to start, the
-   original image tag is moved back onto the `<image>-ROLLBACK` image and the
-   project is recreated on the previous version, then verified again.
-9. Failures are isolated per project. Detailed log per run in `logs/`;
-   exit code is non-zero if anything failed **or** was rolled back.
+1. Scans `base_dir` one level deep for Compose files matching a case-insensitive
+   regex (default `compose.(yaml|yml)`, which also matches `docker-compose.yml`).
+2. Extracts explicit `container_name` values from each Compose file.
+3. Lists running containers through the selected engine.
+4. Updates only projects with at least one matching running container. Other
+   projects are skipped and logged; uncovered running containers are reported.
+5. Applies `exclude_patterns` against the project directory or Compose path.
+6. Optionally tags images with `<image>:<tag>-ROLLBACK` before pulling.
+7. Pulls and recreates matched projects one at a time, then verifies that the
+   named containers are running.
+8. Optionally restores previous image tags and recreates the project if startup
+   verification fails.
+9. Isolates failures per project, writes dated logs under `logs/`, and returns a
+   non-zero exit code if anything failed or was rolled back.
 
-## Usage
+The current scanner intentionally requires explicit `container_name` values and
+supports simple `${VAR}` expansion from the project `.env`. Projects using more
+complex Compose interpolation should be normalized before enabling automatic
+updates.
+
+## Quick start
+
+The updater itself uses only the Python standard library. Use a virtual environment
+for the checkout and any test tooling; do not install packages into the system
+Python.
 
 ```bash
-cp config.toml.example config.toml   # then edit base_dir etc.
-./watchtower_next.py --dry-run       # no changes, prints planned actions
-./watchtower_next.py --verbose       # live run with command output
-./watchtower_next.py --config /path/to/config.toml
+cd ~/git/watchtower-next
+uv venv --python 3.12 .venv       # or python3 -m venv .venv on Linux
+cp config.toml.example config.toml
+.venv/bin/python watchtower_next.py --dry-run
+.venv/bin/python watchtower_next.py --verbose
 ```
 
-Requires Python 3.11+ (stdlib only) and rootless `podman compose`.
+Python 3.11 or newer is required for `tomllib`. On big-mac, the supplied launchd
+template uses the checkout's `.venv/bin/python` explicitly so the scheduled job
+also stays isolated from the system Python.
 
-## Scheduled systemd task setup (cheat sheet)
+## Configuration
 
-The timer runs the updater daily at 04:00 (+ up to 15 min random delay), as a
-**user** unit — no root needed, matching rootless podman.
+See [config.toml.example](config.toml.example) for the complete example.
 
-**Prerequisites:** `config.toml` exists and a manual `./watchtower_next.py --dry-run`
-already ran cleanly.
+| Key | Default | Meaning |
+|---|---|---|
+| `base_dir` | *(required)* | Scan root; immediate subdirectories only. `~/containers` works on Linux and macOS. |
+| `container_engine` | `podman` | Container CLI: `podman` or `docker`. |
+| `docker_host` | unset | Optional Docker daemon socket, useful for launchd/Colima. |
+| `compose_file_regex` | `compose.(yaml|yml)` | Case-insensitive Compose filename regex. |
+| `exclude_patterns` | `[]` | Regexes for projects to skip. |
+| `compose_command` | `<engine> compose` | Optional Compose command override. |
+| `log_dir` | `logs` | Directory for dated run logs. |
+| `log_retention_days` | `30` | Log retention window. |
+| `post_update_wait_seconds` | `10` | Delay before post-update verification. |
+| `auto_rollback` | `false` | Tag images before pulling and restore them after failed startup. |
+| `rollback_tag_cleanup` | `true` | Remove rollback tags after a verified successful update. |
+| `no_pull_projects` | `[]` | Projects whose images are built locally; skip pull and recreate only. |
+| `ignore_buildable` | `true` for Docker, `false` for Podman | Add `--ignore-buildable` to Docker pulls so local-build services do not break a mixed project. |
+| `digest_check` | `true` | Skip pulls when registry digests match. Podman uses Skopeo; Docker currently falls back to pulling. Unavailable checks always fall back to pulling. |
 
-### Install and enable
+For Docker Compose versions without `--ignore-buildable`, set
+`ignore_buildable = false` and give local-build services an explicit
+`pull_policy: never` in their Compose files.
+
+### Docker on big-mac / Colima
+
+A local configuration might look like:
+
+```toml
+base_dir = "~/containers"
+container_engine = "docker"
+docker_host = "unix:///Users/jorge/.colima/default/docker.sock"
+digest_check = false  # Docker currently always pulls; Podman can use Skopeo.
+ignore_buildable = true
+```
+
+The Docker socket and Compose command are both given the host explicitly when
+`docker_host` is set, so scheduled jobs do not depend on the interactive shell's
+Docker context. Colima must be running before the job starts.
+
+## Scheduled tasks
+
+### macOS: launchd
+
+`launchd/watchtower-next.plist` is a template for a weekly Sunday 03:00 user LaunchAgent.
+It is **not enabled automatically**. Adjust the repository, Python, log, and socket
+paths for your checkout, then:
 
 ```bash
-# 1. Copy the unit files into your user systemd directory
+cd ~/git/watchtower-next
+uv venv --python 3.12 .venv       # skip if the isolated environment exists
+mkdir -p logs
+cp launchd/watchtower-next.plist ~/Library/LaunchAgents/local.watchtower-next.plist
+plutil -lint ~/Library/LaunchAgents/local.watchtower-next.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.watchtower-next.plist
+launchctl print "gui/$(id -u)/local.watchtower-next"
+```
+
+A user LaunchAgent requires a logged-in session and a running Colima VM. To stop
+the schedule:
+
+```bash
+launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/local.watchtower-next.plist
+```
+
+### Linux: systemd user units
+
+The existing `systemd/watchtower-next.service` and
+`systemd/watchtower-next.timer` remain the Linux scheduling path. The timer runs
+as a user unit weekly on Sunday at 03:00 with persistent catch-up.
+
+```bash
 mkdir -p ~/.config/systemd/user
-cp systemd/watchtower-next.service systemd/watchtower-next.timer ~/.config/systemd/user/
-
-# 2. Make systemd aware of them (required after any change to unit files)
+cp systemd/watchtower-next.service systemd/watchtower-next.timer \
+  ~/.config/systemd/user/
 systemctl --user daemon-reload
-
-# 3. Enable + start the timer (starts now and on every boot)
 systemctl --user enable --now watchtower-next.timer
-
-# 4. Allow your user units to run while logged out (headless server)
-loginctl enable-linger $USER
-loginctl show-user $USER --property=Linger   # should print Linger=yes
+loginctl enable-linger "$USER"   # needed for headless/logged-out operation
 ```
 
-If you moved the repo somewhere other than `~/git/watchtower-next`, edit the
-`ExecStart=` path in `~/.config/systemd/user/watchtower-next.service` and run
-`daemon-reload` again.
-
-### Verify it is scheduled
+If the checkout is not at `~/git/watchtower-next`, adjust `ExecStart=` in the
+service file. Verify with:
 
 ```bash
 systemctl --user list-timers watchtower-next.timer
-# -> shows NEXT / LEFT / LAST / PASSED columns; NEXT should be ~04:00
-```
-
-To prove the whole chain works without waiting for 04:00, run the service once
-through systemd and check its output:
-
-```bash
 systemctl --user start watchtower-next.service
-systemctl --user status watchtower-next.service     # should be inactive (dead), exit 0
-journalctl --user -u watchtower-next.service -n 50  # stdout of the last run
+journalctl --user -u watchtower-next.service -n 50
 ```
 
-Each run also writes a detailed `logs/watchtower-next-YYYYMMDD-HHMMSS.log` file.
-
-### Change the schedule
-
-Edit `~/.config/systemd/user/watchtower-next.timer`, adjust `OnCalendar=`, then:
-
-```bash
-systemctl --user daemon-reload && systemctl --user restart watchtower-next.timer
-```
-
-`OnCalendar=` examples: `Sat *-*-* 05:00:00` (Saturdays only),
-`*-*-* 04,16:00:00` (twice daily at 04:00 and 16:00).
-
-### Disable / remove
+To disable it:
 
 ```bash
 systemctl --user disable --now watchtower-next.timer
@@ -135,77 +162,36 @@ rm ~/.config/systemd/user/watchtower-next.{service,timer}
 systemctl --user daemon-reload
 ```
 
-`loginctl disable-linger $USER` if you no longer run user units at all.
-
-### Troubleshooting
-
-- **Timer listed but never fires**: check linger (step 4 above) and that the
-  machine is on at the scheduled time — `Persistent=true` catches up a missed
-  run at the next boot.
-- **Service fails**: `journalctl --user -u watchtower-next.service` shows why
-  (most often a missing/invalid `config.toml` — remember it defaults to
-  `config.toml` next to the script).
-
-## Configuration
-
-See [config.toml.example](config.toml.example) for every option:
-
-| Key | Default | Meaning |
-|---|---|---|
-| `base_dir` | *(required)* | Scan root; immediate subdirectories only |
-| `compose_file_regex` | `compose.(yaml|yml)` | Case-insensitive filename regex |
-| `exclude_patterns` | `[]` | Regexes to skip projects |
-| `compose_command` | `podman compose` | Pull/up command prefix |
-| `log_dir` | `logs` | Where dated run logs are written |
-| `log_retention_days` | `30` | Old log cleanup window |
-| `post_update_wait_seconds` | `10` | Wait before post-update verification |
-| `auto_rollback` | `false` | Tag images pre-pull; auto-restore previous version on failed start |
-| `rollback_tag_cleanup` | `true` | Remove ROLLBACK tags after a verified successful update |
-| `no_pull_projects` | `[]` | Projects whose images are built locally; skip `pull`, recreate only |
-| `digest_check` | `true` | Skip the pull when the registry digest matches the local image (needs `skopeo`) |
-
 ## Rollback / escape hatch
 
-### Automatic (opt-in, `auto_rollback = true`)
+Automatic rollback is opt-in with `auto_rollback = true`. Before pulling, the
+script tags the current image as `<image>:<tag>-ROLLBACK`. If the updated project
+fails its running-state check, it restores the old tag and recreates the project.
+Rollback cannot undo database migrations, volume changes, or other external
+side effects.
 
-Before each pull the script tags the currently-used image as
-`<image>:<tag>-ROLLBACK` (e.g. `mongo:7` → `mongo:7-ROLLBACK`), keeping the
-previous version addressable by a stable tag that survives
-`podman image prune`. If the updated project fails to start, the script moves
-the original tag back onto that rollback image and runs `up -d` again — the
-compose file is never modified. It then verifies the containers a second time
-and reports the project as **rolled back** (exit code non-zero, so you notice).
+Digest-pinned and variable-tag image references are skipped for rollback tagging.
+With `rollback_tag_cleanup = true`, rollback tags are removed after a verified
+successful update; set it to `false` to retain them longer.
 
-Digest-pinned image references (`image: mongo@sha256:...`) and variable-tag
-references (`image: localhost:5000/app:${IMAGE_TAG}`) are skipped: the script
-resolves neither without compose's environment, so rollback tagging is not
-possible for them.
-
-By default (`rollback_tag_cleanup = true`) the ROLLBACK tag is removed once an
-update is verified running, so the superseded image becomes dangling and
-cleanable by `podman image prune`. Set `rollback_tag_cleanup = false` to keep
-the tag until the next run re-tags it. Tags are always kept when an update
-fails or is rolled back.
-
-### Manual
-
-The previous image stays in local storage after a pull even without the
-rollback feature. If an updated project misbehaves:
+Manual recovery uses the selected engine:
 
 ```bash
 cd ~/containers/<project>
-podman compose down
-# optionally pin the old image tag in the compose file
-podman compose up -d
+podman compose down       # Linux/Podman example
+docker compose down       # Docker example
+# Optionally pin the old image tag in the Compose file, then:
+podman compose up -d      # or docker compose up -d
 ```
-
-Note: if a **new image version itself** changes UID expectations against
-bind-mounted volumes, the update will still fail — that is an image-side
-change, not drift. The script isolates the failure to that one project,
-leaves the old image available, and reports it in the log.
 
 ## Verification
 
-- `--dry-run` should list the expected projects, matches, and exclusions.
-- `systemctl --user list-timers` shows the next trigger.
-- Each run writes `logs/watchtower-next-YYYYMMDD-HHMMSS.log`.
+Run the isolated unit test suite:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+Before a live run, confirm that `--dry-run` lists the expected projects and
+running-container matches. Each real run also writes
+`logs/watchtower-next-YYYYMMDD-HHMMSS.log`.

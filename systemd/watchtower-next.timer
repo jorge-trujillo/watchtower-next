@@ -1,9 +1,8 @@
 [Unit]
-Description=Run watchtower-next daily
+Description=Run watchtower-next weekly
 
 [Timer]
-OnCalendar=*-*-* 04:00:00
-RandomizedDelaySec=15m
+OnCalendar=Sun *-*-* 03:00:00
 Persistent=true
 
 [Install]

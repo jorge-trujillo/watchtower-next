@@ -1,10 +1,22 @@
 # watchtower-next configuration
 # Copy to config.toml and adjust. Paths are resolved relative to this file
-# unless they are absolute. `~` is expanded.
+# unless they are absolute. `~` is expanded on both Linux and macOS.
 
 # Required: directory whose immediate subdirectories are scanned.
 # Exactly one level: BASE_DIR/<project>/<compose file>
-base_dir = "/home/jorge/containers"
+base_dir = "~/containers"
+
+# Container CLI: "podman" (default, preserving existing Linux setups) or
+# "docker". The Compose command defaults to "<engine> compose".
+container_engine = "podman"
+
+# Optional Docker daemon socket. This is especially useful for a user launchd
+# job on macOS, where the interactive Docker context may not be inherited.
+# docker_host = "unix:///Users/jorge/.colima/default/docker.sock"
+
+# Optional override for the Compose command. If omitted, it is derived from
+# container_engine (for example, "docker compose").
+# compose_command = "docker compose"
 
 # Case-insensitive regex matched against filenames (grep -Ei semantics).
 # The default also matches docker-compose.yaml / docker-compose.yml.
@@ -16,10 +28,6 @@ exclude_patterns = [
     # "mongodb",
     # "experiments/",
 ]
-
-# Command used for pull/up. "-f <compose file>" and the subcommand are
-# appended by the script; it runs with the project directory as cwd.
-compose_command = "podman compose"
 
 # Run logs are written here as watchtower-next-YYYYMMDD-HHMMSS.log
 log_dir = "logs"
@@ -38,18 +46,24 @@ post_update_wait_seconds = 10
 auto_rollback = true
 
 # After a project updates and verifies successfully, remove the ROLLBACK tag
-# so the superseded image becomes dangling and `podman image prune` can
-# reclaim it. Set to false to keep every rollback tag until the next run
-# re-tags it (uses more disk, slightly safer window).
+# so the superseded image becomes dangling and can be reclaimed by the
+# engine's image prune command. Set to false to keep every rollback tag until
+# the next run re-tags it (uses more disk, slightly safer window).
 rollback_tag_cleanup = true
 
-# Projects whose images are built locally (podman build) and only change when
-# rebuilt. These skip the `pull` step entirely -- a registry pull would fail
-# -- while `up -d` still recreates containers whenever the image ID changed.
+# Projects whose images are built locally and only change when rebuilt. These
+# skip the pull step entirely while up -d still recreates containers whenever
+# the image ID changed.
 # no_pull_projects = ["nginx"]
 
-# Before pulling, ask the registry (skopeo, manifest-only, no layers) whether
-# each image's digest actually changed; skip the pull when it did not.
-# Requires skopeo; if it is missing or fails, the run falls back to always
-# pulling. Set to false to always pull.
+# Docker Compose pull supports --ignore-buildable. It is enabled by default
+# for Docker so a project mixing registry images and local builds can update
+# without trying to pull a local-only image. Podman ignores this setting.
+# ignore_buildable = true
+
+# Before pulling, ask the registry whether each image's digest changed and
+# skip the pull when it did not. Podman uses skopeo. Docker currently falls
+# back to always pulling because local index and platform manifest digests
+# differ across Docker versions. Set to false to make the Docker behavior
+# explicit; unavailable checks always fall back to pulling.
 digest_check = true
